@@ -11,15 +11,18 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import mozjpeg_lossless_optimization as mozjpeg
+import numpy as np
 import oxipng
 import pi_heif
-from PIL import Image, ImageChops, ImageCms, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageChops, ImageCms, ImageFile, ImageOps, UnidentifiedImageError
 
 from . import look
 from .palette import reduce_colours
 
 pi_heif.register_heif_opener()
 Image.MAX_IMAGE_PIXELS = 300_000_000
+# Progressive JPEGs are buffered whole; noisy pictures outgrow the default guess.
+ImageFile.MAXBLOCK = 16 * 1024 * 1024
 warnings.simplefilter("ignore", Image.DecompressionBombWarning)
 
 EXTENSIONS = {".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp", ".avif", ".heic", ".heif",
@@ -92,6 +95,7 @@ class _Source:
     mark: int  # level rank this app already applied, 0 if none
     private: bool  # carries details such as date, camera or location
     frames: Image.Image | None = None
+    note: str = ""
 
 
 def _jpeg_quality(im) -> int | None:
@@ -132,6 +136,15 @@ def _to_srgb(im: Image.Image, icc: bytes | None) -> Image.Image:
     return im.convert("RGB")
 
 
+def _to_8_bit(im: Image.Image) -> Image.Image:
+    a = np.asarray(im).astype(np.int64)
+    if a.min() < 0 or a.max() > 65535:
+        raise ImageError("Scientific 32-bit greyscale images aren't supported")
+    if a.max() > 255:
+        a = a >> (4 if a.max() < 4096 else 8)  # 12-bit scanners leave the top bits empty
+    return Image.fromarray(a.astype(np.uint8))
+
+
 def _read(path: Path, s: Settings) -> _Source:
     try:
         data = path.read_bytes()
@@ -168,12 +181,14 @@ def _read(path: Path, s: Settings) -> _Source:
     if isinstance(label, str) and label.startswith(MARK):
         mark = next((v.rank for k, v in LEVELS.items() if label == MARK + k), 0)
 
-    seq = None
+    seq, note = None, ""
     if animated:
         seq = im
     else:
-        if im.mode.startswith("I") or im.mode == "F":
-            raise ImageError("Scientific 16-bit greyscale images aren't supported")
+        if im.mode.startswith("I"):
+            im, note = _to_8_bit(im), "16-bit greyscale became 8-bit"
+        elif im.mode == "F":
+            raise ImageError("Scientific floating-point images aren't supported")
         if im.mode in ("P", "PA", "LA", "La", "RGBa"):
             clear = im.mode != "P" or "transparency" in im.info
             im = im.convert("RGBA" if clear else "RGB")
@@ -199,7 +214,7 @@ def _read(path: Path, s: Settings) -> _Source:
     if xmp and (b"hdrgm" in xmp or b"Container" in xmp or len(xmp) > 60_000):
         xmp = None  # refers to HDR extras that don't survive re-encoding
     return _Source(im, fmt, size, data, info.get("icc_profile"), exif, xmp,
-                   info.get("dpi"), quality, mark, private, seq)
+                   info.get("dpi"), quality, mark, private, seq, note)
 
 
 def _details(src: _Source, level: str, keep: bool) -> bytes:
@@ -331,9 +346,25 @@ def _encode(src: _Source, s: Settings) -> tuple[bytes, str, str]:
 
     if s.target_bytes:
         meta["exif"] = _details(src, "strong", s.keep_details)
-        data, fits = _encode_to_size(im, fmt, s.target_bytes, meta)
-        if not fits:
+        if len(meta.get("xmp", b"")) > s.target_bytes * 0.05:
+            del meta["xmp"]
+        if fmt == "PNG":
+            # A few tiles tell whether packing the whole picture is worth the wait.
+            part = look.sample(im)
+            guess = len(_png(part, 0.9)) * (im.width * im.height) / (part.width * part.height)
+            if guess < s.target_bytes * 2.5:
+                data = _png(im, 0.9, **meta)
+                if len(data) <= s.target_bytes:
+                    return data, fmt, note
+            # A full-size JPEG or WebP beats a tiny PNG.
+            fmt = "WEBP" if im.mode == "RGBA" else "JPEG"
+            note = f"Saved as {'WebP' if fmt == 'WEBP' else fmt} to fit the limit"
+            meta.pop("dpi", None) if fmt == "WEBP" else None
+        data, size = _encode_to_size(im, fmt, s.target_bytes, meta)
+        if len(data) > s.target_bytes:
             note = "This is the smallest it can go"
+        elif size != im.size:
+            note = ". ".join(filter(None, (note, f"Resized to {size[0]} × {size[1]}")))
         return data, fmt, note
 
     level = LEVELS[s.level]
@@ -356,36 +387,72 @@ def _encode(src: _Source, s: Settings) -> tuple[bytes, str, str]:
     return data, fmt, note
 
 
-def _encode_to_size(im, fmt: str, target: int, meta: dict) -> tuple[bytes, bool]:
-    """Lower quality first; shrink the picture only when that isn't enough."""
-    best = None
-    for _ in range(14):
-        if fmt == "PNG":
-            data = _png(im, 0.0 if best else 0.94, **meta)
-            if len(data) > target and not best:
-                data = min(data, _png(im, 0.0, **meta), key=len)
+SCALES = (1, 0.84, 0.71, 0.59, 0.5, 0.42, 0.35, 0.29, 0.25, 0.2, 0.15, 0.1, 0.07, 0.05, 0.03)
+LOWEST, HIGHEST = 25, 92
+VIEW = 2200  # longest side at which versions are compared: a photo filling a screen
+
+
+def _scaled(im: Image.Image, k: float) -> Image.Image:
+    if k == 1:
+        return im
+    return im.resize(tuple(max(1, round(d * k)) for d in im.size), Image.Resampling.LANCZOS)
+
+
+def _quality_for(im: Image.Image, fmt: str, target: int, sub: str) -> int:
+    """Roughly the best quality that fits, 0 if none does. Uses quick encodings."""
+    room = target * (1.08 if fmt == "JPEG" else 1.02)  # the final encoding packs tighter
+    lo, hi = LOWEST - 1, HIGHEST + 1
+    q = 60
+    while hi - lo > 4:
+        if len(_save(im, fmt, q, False, subsampling=sub)) <= room:
+            lo = q
         else:
-            lo, hi = 38, 90
-            data = _save(im, fmt, lo, True, **meta)
-            while len(data) <= target and hi - lo > 2:
-                mid = (lo + hi + 1) // 2
-                trial = _save(im, fmt, mid, True, **meta)
-                if len(trial) <= target:
-                    lo, data = mid, trial
-                else:
-                    hi = mid
-        if best is None or len(data) < len(best):
-            best = data
-        if len(best) <= target:
-            return best, True
-        if max(im.size) < 96:
+            hi = q
+        q = (lo + hi) // 2
+    return lo if lo >= LOWEST else 0
+
+
+def _encode_to_size(im, fmt: str, target: int, meta: dict) -> tuple[bytes, tuple[int, int]]:
+    """The version within `target` bytes that looks closest to the original.
+
+    Fewer pixels at a decent quality often look better than all of them at a poor
+    one, so several sizes are tried and compared as they'd appear on a screen.
+    """
+    overhead = sum(len(v) for v in meta.values() if isinstance(v, bytes))
+    room = max(target - overhead, 200)
+    sub = "4:4:4" if look.has_fine_colour(look.sample(im)) else "4:2:0"
+    view = _fit(im, VIEW)
+    best = None
+    for k in SCALES:
+        small = _scaled(im, k)
+        q = _quality_for(small, fmt, room, sub)
+        if q:
+            shown = _decode(_save(small, fmt, q, False, subsampling=sub))
+            score = look.similarity(view, shown.convert(view.mode).resize(view.size, Image.Resampling.BICUBIC))
+            if best and score < best[0] + 0.004:
+                break  # keep the pixels unless losing them clearly helps
+            best = score, small, q
+            if q >= 66:  # good enough to keep every pixel
+                break
+        if max(small.size) < 40:
             break
-        k = max(0.5, min(0.9, (target / len(data)) ** 0.5))
-        im = im.resize(tuple(max(1, round(d * k)) for d in im.size), Image.Resampling.LANCZOS)
-    return best, False
+    if not best:
+        return _save(small, fmt, LOWEST, True, subsampling=sub, **meta), small.size
+    _, small, q = best
+    data = _save(small, fmt, q, True, subsampling=sub, **meta)
+    while len(data) > target and q > 5:
+        q = max(5, q - 3)
+        data = _save(small, fmt, q, True, subsampling=sub, **meta)
+    while len(data) < target * 0.97 and q < HIGHEST:
+        q += 2
+        more = _save(small, fmt, q, True, subsampling=sub, **meta)
+        if len(more) > target:
+            break
+        data = more
+    return data, small.size
 
 
-def _encode_animation(src: _Source, s: Settings) -> bytes:
+def _encode_animation(src: _Source, s: Settings) -> tuple[bytes, str]:
     im, frames, times = src.frames, [], []
     for i in range(im.n_frames):
         im.seek(i)
@@ -393,12 +460,27 @@ def _encode_animation(src: _Source, s: Settings) -> bytes:
         frame.info = {}
         frames.append(frame)
         times.append(im.info.get("duration", 100) or 100)
-    buf = io.BytesIO()
-    q = {"light": 80, "balanced": 65, "strong": 45}[s.level]
-    frames[0].save(buf, "WEBP", save_all=True, append_images=frames[1:], duration=times,
-                   loop=im.info.get("loop", 1), quality=q, method=4, minimize_size=True,
-                   exif=_details(src, s.level, s.keep_details))
-    return buf.getvalue()
+    loop, level = im.info.get("loop", 1), "strong" if s.target_bytes else s.level
+    details = _details(src, level, s.keep_details)
+
+    def save(k, q):
+        buf = io.BytesIO()
+        small = [_scaled(f, k) for f in frames]
+        small[0].save(buf, "WEBP", save_all=True, append_images=small[1:], duration=times,
+                      loop=loop, quality=q, method=4, minimize_size=True, exif=details)
+        return buf.getvalue()
+
+    if not s.target_bytes:
+        return save(1, {"light": 80, "balanced": 65, "strong": 45}[s.level]), ""
+    k = 1.0
+    for q in (75, 50, 32, 32, 28, 25, 25, 25):
+        data = save(k, q)
+        if len(data) <= s.target_bytes:
+            size = _scaled(frames[0], k).size
+            return data, "" if k == 1 else f"Resized to {size[0]} × {size[1]}"
+        if q <= 32:
+            k *= max(0.3, min(0.9, (s.target_bytes / len(data)) ** 0.5 * 0.95))
+    return data, "This is the smallest it can go"
 
 
 def _check(data: bytes, src: Image.Image) -> None:
@@ -466,9 +548,16 @@ def compress(source: str | Path, folder: str | Path, settings: Settings | None =
     data, fmt, note = None, src.format, ""
 
     rank = 3 if s.target_bytes else LEVELS[s.level].rank
+    too_big = s.target_bytes and original > s.target_bytes
     if src.frames is not None:
-        if s.format == "WEBP" or (s.format == "keep" and src.format == "WEBP" and not src.mark):
-            data, fmt, convert = _encode_animation(src, s), "WEBP", s.format != "keep"
+        if too_big or s.format == "WEBP" or (
+                s.format == "keep" and src.format == "WEBP" and not src.mark and not s.target_bytes):
+            data, note = _encode_animation(src, s)
+            fmt, convert = "WEBP", s.format != "keep"
+            if src.format != "WEBP" and s.format != "WEBP":
+                note = ". ".join(filter(None, ("Saved as animated WebP to fit the limit", note)))
+        elif s.target_bytes and not strip:
+            note = "Already under the size limit"
         else:
             note, convert = "Animations are only compressed when saving as WebP", False
             if strip and src.format != "GIF":
@@ -481,6 +570,7 @@ def compress(source: str | Path, folder: str | Path, settings: Settings | None =
         try:
             data, fmt, note = _encode(src, s)
             _check(data, src.im)
+            note = note or src.note
         except ImageError:
             raise
         except (OSError, ValueError) as e:
@@ -490,7 +580,7 @@ def compress(source: str | Path, folder: str | Path, settings: Settings | None =
 
     # A copy must never leak details the user asked to remove, nor ignore a new
     # format, size or limit. Otherwise a second lossy pass has to be worth it.
-    over = s.target_bytes and original > s.target_bytes and data and len(data) < original
+    over = too_big and data and len(data) < original
     asked = convert or resized or strip or over
     if data is not None and not asked and len(data) >= original * 0.9:
         data, note = None, note if note == PHOTO_PNG else "Already compact"

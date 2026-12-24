@@ -277,3 +277,66 @@ def test_iphone_style_heic(tmp_path):
     red = out.convert("RGB").getpixel((370, 30))
     assert red[0] > 150 and red[1] < 90, "the red corner ends up top right"
     assert out.getexif()[272] == "Camera X" and out.getexif().get(274, 1) == 1
+
+
+def noisy(w, h):
+    import numpy as np
+    a = np.asarray(pictures.photo(w, h), np.float32)
+    return Image.fromarray(np.clip(a + np.random.default_rng(2).normal(0, 9, (h, w, 1)), 0, 255).astype(np.uint8))
+
+
+def test_photo_png_becomes_jpeg_rather_than_tiny(tmp_path):
+    src = shot(tmp_path / "a.png", noisy(1600, 1200))
+    r = run(src, tmp_path, target_bytes=400_000)
+    out = Image.open(r.output)
+    assert r.new_size <= 400_000 and out.format == "JPEG" and "JPEG" in r.note
+    assert out.width >= 1200
+
+
+def test_transparent_photo_becomes_webp_and_stays_transparent(tmp_path):
+    im = noisy(1400, 1000).convert("RGBA")
+    im.paste((0, 0, 0, 0), (0, 0, 300, 300))
+    r = run(shot(tmp_path / "a.png", im), tmp_path, target_bytes=300_000)
+    out = Image.open(r.output)
+    assert r.new_size <= 300_000 and out.format == "WEBP" and out.convert("RGBA").getpixel((40, 40))[3] == 0
+
+
+def test_screenshot_png_stays_png_under_the_limit(tmp_path):
+    src = tmp_path / "a.png"
+    pictures.graphic(1600, 1000).save(src, compress_level=0)
+    r = run(src, tmp_path, target_bytes=100_000)
+    assert r.output.endswith(".png") and r.new_size <= 100_000 and Image.open(r.output).size == (1600, 1000)
+
+
+def test_fewer_pixels_beat_ruined_ones(tmp_path):
+    src = shot(tmp_path / "a.jpg", noisy(3000, 2000), quality=95)
+    r = run(src, tmp_path, target_bytes=90_000)
+    assert r.new_size <= 90_000 and Image.open(r.output).width < 3000 and "Resized" in r.note
+    r = run(src, tmp_path, target_bytes=1_500_000)
+    assert r.new_size <= 1_500_000 and Image.open(r.output).width == 3000
+
+
+@pytest.mark.parametrize("name", ["a.gif", "a.webp"])
+def test_animation_fits_the_limit(tmp_path, name):
+    frames = [noisy(400, 300).rotate(i * 15) for i in range(8)]
+    src = tmp_path / name
+    frames[0].save(src, save_all=True, append_images=frames[1:], duration=80, loop=0)
+    limit = src.stat().st_size // 12
+    r = run(src, tmp_path, target_bytes=limit)
+    assert r.new_size <= limit and Image.open(r.output).n_frames == 8 and r.output.endswith(".webp")
+    assert run(src, tmp_path, target_bytes=50_000_000).copied
+
+
+@pytest.mark.parametrize("shift,name", [(8, "a.png"), (8, "a.tif"), (4, "b.tif")])
+def test_16_bit_greyscale(tmp_path, shift, name):
+    import numpy as np
+    grey = pictures.photo(900, 700).convert("L")
+    src = tmp_path / name
+    Image.fromarray(np.asarray(grey).astype(np.uint16) << shift).save(src)
+    out = Image.open(run(src, tmp_path, format="JPEG").output)
+    assert abs(out.convert("L").resize((1, 1)).getpixel((0, 0)) - grey.resize((1, 1)).getpixel((0, 0))) < 4
+
+
+def test_impossible_limit_says_so(jpg, tmp_path):
+    r = run(jpg, tmp_path, target_bytes=300)
+    assert "smallest" in r.note and r.new_size < 5_000

@@ -328,7 +328,8 @@ class Window(QMainWindow):
         self.group, self.cards = QButtonGroup(self), {}
         for key, label, text in LEVELS:
             self._card(cards, key, LevelCard(label, QLabel(text, objectName="muted")))
-        self.target = QSpinBox(minimum=10, maximum=50_000, singleStep=50, value=500, suffix=" KB")
+        self.target = QSpinBox(minimum=10, maximum=50_000, singleStep=50, value=1000, suffix=" KB")
+        self.target.setToolTip("1000 KB is 1 MB")
         self.target.setAccessibleName("Largest size per image in kilobytes")
         self.target.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
         body = QWidget()
@@ -401,8 +402,11 @@ class Window(QMainWindow):
 
     def _restore(self) -> None:
         s = self.settings
-        self.target.setValue(int(s.value("target_kb", 500)))
-        self.cards.get(s.value("level", "balanced"), self.cards["balanced"]).radio.setChecked(True)
+        # Version 1.1 made a 1 MB limit the starting point; later choices are kept.
+        current = int(s.value("settings_version", 1)) >= 2
+        self.target.setValue(int(s.value("target_kb", 1000)) if current else 1000)
+        level = s.value("level", "target") if current else "target"
+        self.cards.get(level, self.cards["target"]).radio.setChecked(True)
         self.format.setCurrentIndex(max(0, self.format.findData(s.value("format", "keep"))))
         self.edge.setCurrentIndex(max(0, self.edge.findData(int(s.value("edge", 0)))))
         self.keep.setChecked(s.value("keep_details", "true") in (True, "true"))
@@ -411,6 +415,7 @@ class Window(QMainWindow):
 
     def _save(self) -> None:
         s = self.settings
+        s.setValue("settings_version", 2)
         s.setValue("level", self.level())
         s.setValue("target_kb", self.target.value())
         s.setValue("format", self.format.currentData())

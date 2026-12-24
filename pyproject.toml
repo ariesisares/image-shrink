@@ -1,6 +1,6 @@
 [project]
 name = "imgshrink"
-version = "1.0.0"
+version = "1.1.0"
 description = "Shrink whole folders of images locally on macOS and Windows"
 requires-python = ">=3.11"
 dependencies = [

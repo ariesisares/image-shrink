@@ -14,6 +14,8 @@ from .worker import Batch, Task
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):  # old consoles lack many characters
+        sys.stdout.reconfigure(errors="replace")
     p = argparse.ArgumentParser(prog="imgshrink", description="Shrink images and folders locally.")
     p.add_argument("paths", nargs="+", type=Path, help="images or folders")
     p.add_argument("-l", "--level", choices=LEVELS, default="balanced")

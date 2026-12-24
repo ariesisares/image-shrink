@@ -49,6 +49,7 @@ def wait(app, until, seconds=40):
 def test_whole_folder_then_again_with_other_settings(app, window, folder, tmp_path):
     window.add_paths([folder])
     assert window.go.text() == "Compress 7 images"
+    window.cards["balanced"].radio.setChecked(True)
     window.go.click()
     assert window.go.text() == "Stop" and not window.options.isEnabled()
     wait(app, lambda: window.batch is None)
@@ -112,4 +113,17 @@ def test_remove_and_settings_are_remembered(app, window, folder, tmp_path):
     again = Window(window.settings)
     s = again.current_settings()
     assert s.target_bytes == 250_000 and not s.keep_details
+    again.close()
+
+
+def test_starts_with_a_one_megabyte_limit(app, tmp_path):
+    old = QSettings(str(tmp_path / "old.ini"), QSettings.Format.IniFormat)
+    old.setValue("level", "balanced")
+    old.setValue("target_kb", 500)
+    w = Window(old)
+    assert w.current_settings().target_bytes == 1_000_000
+    w.cards["strong"].radio.setChecked(True)
+    w.close()
+    again = Window(old)
+    assert again.level() == "strong", "choices made since then are kept"
     again.close()

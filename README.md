@@ -38,7 +38,7 @@ Drop images or folders on the window and press *Compress*. Subfolders are includ
 | Setting | What it does |
 |---|---|
 | Light, Balanced, Strong | How closely the result must match the original |
-| Fit to size | Largest file size per image. Lowers quality first, then dimensions |
+| Fit to size | Largest file size per image. The app starts with this, at 1000 KB (1 MB) |
 | Format | Keep each format, or convert to JPEG, WebP or AVIF |
 | Longest side | Scales large images down. Never enlarges |
 | Keep date, camera and location | Turn off to remove these before sharing |
@@ -46,6 +46,17 @@ Drop images or folders on the window and press *Compress*. Subfolders are includ
 Reads JPEG, PNG, WebP, AVIF, HEIC, GIF, BMP, TIFF and JPEG 2000. With *Same as
 original*, HEIC and JPEG 2000 become JPEG, and TIFF and BMP become JPEG or PNG
 depending on their content.
+
+## Fit to size
+
+Every image comes out at or under the size you enter. Quality and dimensions are
+chosen together: a 12-megapixel photo usually keeps all its pixels at 1 MB, and a
+larger one is scaled down only when that looks better than a lower quality. Images
+already under the limit are copied unchanged.
+
+With *Same as original*, a PNG that can't fit becomes a JPEG, or a WebP if it is
+transparent, and an animated GIF becomes an animated WebP. The list says when this
+happened.
 
 ## How it works
 
@@ -59,8 +70,8 @@ Images it already compressed are recognised and not degraded a second time.
 
 ## Limits
 
-- Animations are compressed only when saving as WebP.
-- Multi-page TIFF and 16-bit greyscale images are not supported.
+- With Light, Balanced and Strong, animations are compressed only when saving as WebP.
+- Multi-page TIFF is not supported. 16-bit greyscale becomes 8-bit.
 - Live Photo video, HDR gain maps and depth data are not kept.
 - Transparent images are saved as PNG when JPEG is chosen.
 
